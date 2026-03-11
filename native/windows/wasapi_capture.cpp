@@ -1,11 +1,39 @@
 #include "wasapi_capture.h"
 #include <combaseapi.h>
 #include <avrt.h>
-#include <cmath>
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "avrt.lib")
+
+static const GUID IID_IAgileObject_local =
+    { 0x94EA2B94, 0xE9CC, 0x49E0, { 0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90 } };
+
+static std::string FormatHRESULT(HRESULT hr) {
+    char buffer[16];
+    std::snprintf(buffer, sizeof(buffer), "0x%08lX", static_cast<unsigned long>(hr));
+    return buffer;
+}
+
+static HRESULT CreateProcessLoopbackFormat(WAVEFORMATEX** format) {
+    if (!format) return E_POINTER;
+
+    *format = static_cast<WAVEFORMATEX*>(CoTaskMemAlloc(sizeof(WAVEFORMATEX)));
+    if (!*format) return E_OUTOFMEMORY;
+
+    auto* fmt = *format;
+    ZeroMemory(fmt, sizeof(WAVEFORMATEX));
+    fmt->wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    fmt->nChannels = 2;
+    fmt->nSamplesPerSec = 48000;
+    fmt->wBitsPerSample = 32;
+    fmt->nBlockAlign = fmt->nChannels * fmt->wBitsPerSample / 8;
+    fmt->nAvgBytesPerSec = fmt->nSamplesPerSec * fmt->nBlockAlign;
+
+    return S_OK;
+}
 
 // Helper to convert narrow string to wide string
 static std::wstring Utf8ToWide(const char* str) {
@@ -58,7 +86,8 @@ ULONG STDMETHODCALLTYPE ActivationCompletionHandler::Release() {
 }
 
 HRESULT STDMETHODCALLTYPE ActivationCompletionHandler::QueryInterface(REFIID riid, void** ppv) {
-    if (riid == IID_IUnknown || riid == __uuidof(IActivateAudioInterfaceCompletionHandler)) {
+    if (riid == IID_IUnknown || riid == __uuidof(IActivateAudioInterfaceCompletionHandler) ||
+        riid == IID_IAgileObject_local) {
         *ppv = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);
         AddRef();
         return S_OK;
@@ -77,8 +106,14 @@ HRESULT STDMETHODCALLTYPE ActivationCompletionHandler::ActivateCompleted(
 }
 
 HRESULT ActivationCompletionHandler::Wait(DWORD timeout) {
-    WaitForSingleObject(completionEvent_, timeout);
-    return completed_ ? S_OK : E_FAIL;
+    DWORD waitResult = WaitForSingleObject(completionEvent_, timeout);
+    if (waitResult == WAIT_OBJECT_0 && completed_) {
+        return S_OK;
+    }
+    if (waitResult == WAIT_TIMEOUT) {
+        return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+    }
+    return E_FAIL;
 }
 
 // ============================================================================
@@ -198,7 +233,12 @@ HRESULT WasapiCapture::InitializeProcessLoopback(DWORD targetPid, PROCESS_LOOPBA
     }
 
     // Wait for activation to complete
-    completionHandler->Wait(5000);  // 5 second timeout
+    hr = completionHandler->Wait(5000);  // 5 second timeout
+    if (FAILED(hr)) {
+        completionHandler->Release();
+        if (asyncOp) asyncOp->Release();
+        return hr;
+    }
 
     // Get the result
     HRESULT activateResult = S_OK;
@@ -227,14 +267,17 @@ HRESULT WasapiCapture::InitializeProcessLoopback(DWORD targetPid, PROCESS_LOOPBA
         return hr;
     }
 
-    // Get the mix format
-    hr = audioClient_->GetMixFormat(&mixFormat_);
+    // Process loopback clients do not consistently implement GetMixFormat.
+    // Use a fixed float format and let the engine convert as needed.
+    hr = CreateProcessLoopbackFormat(&mixFormat_);
     if (FAILED(hr)) return hr;
 
     // Initialize the audio client
     hr = audioClient_->Initialize(
         AUDCLNT_SHAREMODE_SHARED,
-        0,  // No additional flags needed for process loopback
+        AUDCLNT_STREAMFLAGS_LOOPBACK |
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
         10000000,  // 1 second buffer
         0,
         mixFormat_,
@@ -359,7 +402,8 @@ int32_t WasapiCapture::StartSystemAudio(
 
     if (FAILED(hr)) {
         if (eventCallback_) {
-            eventCallback_(2, "Failed to initialize audio capture", userContext_);
+            std::string message = "Failed to initialize audio capture (HRESULT " + FormatHRESULT(hr) + ")";
+            eventCallback_(2, message.c_str(), userContext_);
         }
         return -3;
     }
