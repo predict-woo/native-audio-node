@@ -1,145 +1,141 @@
-name: Build and Publish
+name: Build
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches:
+      - '**'
+  pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '20'
+  PNPM_VERSION: '9'
+
 jobs:
-  build-native:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-14
-            platform: darwin
-            arch: arm64
-            package: darwin-arm64
-          - os: macos-13
-            platform: darwin
-            arch: x64
-            package: darwin-x64
-          - os: windows-latest
-            platform: win32
-            arch: x64
-            package: win32-x64
-          # Windows ARM64 requires special runner or cross-compilation
-          # - os: windows-11-arm
-          #   platform: win32
-          #   arch: arm64
-          #   package: win32-arm64
-
-    runs-on: ${{ matrix.os }}
-    
+  build-macos-arm64:
+    name: Build macOS arm64
+    runs-on: blacksmith-6vcpu-macos-15
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v2
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: ${{ env.PNPM_VERSION }}
 
-      - uses: actions/setup-node@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: 'pnpm'
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
 
       - name: Install dependencies
-        run: pnpm install
+        run: pnpm install --frozen-lockfile
 
       - name: Build native addon
         run: pnpm run build:native
 
-      - name: Copy binary to package
-        run: node scripts/copy-binary.js
+      - name: Stage platform package
+        run: cp build/Release/native_audio.node packages/darwin-arm64/native_audio.node
 
-      - name: Upload binary
+      - name: Inspect binary
+        run: |
+          file packages/darwin-arm64/native_audio.node
+          lipo -info packages/darwin-arm64/native_audio.node
+
+      - name: Check npm package contents
+        working-directory: packages/darwin-arm64
+        run: npm pack --dry-run
+
+      - name: Upload native binary
         uses: actions/upload-artifact@v4
         with:
-          name: native-audio-${{ matrix.package }}
-          path: packages/${{ matrix.package }}/native_audio.node
+          name: native-audio-darwin-arm64
+          path: packages/darwin-arm64/native_audio.node
+          if-no-files-found: error
+          retention-days: 7
 
-  build-typescript:
-    runs-on: ubuntu-latest
-    needs: build-native
-    
+  build-win32-x64:
+    name: Build Windows x64
+    runs-on: blacksmith-4vcpu-windows-2025
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v2
-        with:
-          version: 9
+      - name: Enable long paths
+        shell: powershell
+        run: |
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
+          git config --system core.longpaths true
 
-      - uses: actions/setup-node@v4
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
         with:
-          node-version: 20
-          cache: 'pnpm'
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
       - name: Install dependencies
-        run: pnpm install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build native addon
+        run: pnpm run build:native
+
+      - name: Stage platform package
+        run: cp build/Release/native_audio.node packages/win32-x64/native_audio.node
+
+      - name: Check npm package contents
+        working-directory: packages/win32-x64
+        run: npm pack --dry-run
+
+      - name: Upload native binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-audio-win32-x64
+          path: packages/win32-x64/native_audio.node
+          if-no-files-found: error
+          retention-days: 7
+
+  build-typescript:
+    name: Build TypeScript
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Build TypeScript
         run: pnpm run build:ts
-
-      - name: Upload dist
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-audio-node-dist
-          path: packages/native-audio-node/dist
-
-  publish:
-    runs-on: ubuntu-latest
-    needs: [build-native, build-typescript]
-    if: startsWith(github.ref, 'refs/tags/v')
-    
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v2
-        with:
-          version: 9
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Copy binaries to packages
-        run: |
-          cp artifacts/native-audio-darwin-arm64/native_audio.node packages/darwin-arm64/
-          cp artifacts/native-audio-darwin-x64/native_audio.node packages/darwin-x64/
-          cp artifacts/native-audio-win32-x64/native_audio.node packages/win32-x64/
-          # cp artifacts/native-audio-win32-arm64/native_audio.node packages/win32-arm64/
-
-      - name: Copy TypeScript dist
-        run: cp -r artifacts/native-audio-node-dist packages/native-audio-node/dist
-
-      - name: Publish darwin-arm64
-        run: cd packages/darwin-arm64 && npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Publish darwin-x64
-        run: cd packages/darwin-x64 && npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Publish win32-x64
-        run: cd packages/win32-x64 && npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      # - name: Publish win32-arm64
-      #   run: cd packages/win32-arm64 && npm publish --access public
-      #   env:
-      #     NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Publish main package
-        run: cd packages/native-audio-node && npm publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

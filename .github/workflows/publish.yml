@@ -1,0 +1,298 @@
+name: Publish npm packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish, without the leading v. Defaults to the current tag.
+        required: false
+        type: string
+      npm_tag:
+        description: npm dist-tag. Defaults to latest, or next for prerelease versions.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-npm-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  BUILD_NODE_VERSION: '20'
+  PUBLISH_NODE_VERSION: '24'
+  PNPM_VERSION: '9'
+
+jobs:
+  prepare:
+    name: Prepare release
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      npm_tag: ${{ steps.meta.outputs.npm_tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Derive release metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_NPM_TAG: ${{ inputs.npm_tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_VERSION" ]]; then
+            VERSION="$INPUT_VERSION"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver version: $VERSION" >&2
+            exit 1
+          fi
+
+          NPM_TAG="$INPUT_NPM_TAG"
+          if [[ -z "$NPM_TAG" ]]; then
+            if [[ "$VERSION" == *-* ]]; then
+              NPM_TAG="next"
+            else
+              NPM_TAG="latest"
+            fi
+          fi
+
+          node - "$VERSION" <<'NODE'
+          const fs = require('node:fs')
+
+          const expectedVersion = process.argv[2]
+          const packageFiles = [
+            'packages/native-audio-node/package.json',
+            'packages/darwin-arm64/package.json',
+            'packages/win32-x64/package.json',
+          ]
+
+          for (const file of packageFiles) {
+            const pkg = JSON.parse(fs.readFileSync(file, 'utf8'))
+            if (pkg.version !== expectedVersion) {
+              throw new Error(`${file} has version ${pkg.version}, expected ${expectedVersion}`)
+            }
+          }
+          NODE
+
+          {
+            echo "version=$VERSION"
+            echo "npm_tag=$NPM_TAG"
+          } >> "$GITHUB_OUTPUT"
+
+  build-macos-arm64:
+    name: Build macOS arm64 package
+    runs-on: blacksmith-6vcpu-macos-15
+    needs: prepare
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.BUILD_NODE_VERSION }}
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build native addon
+        run: pnpm run build:native
+
+      - name: Stage platform package
+        run: cp build/Release/native_audio.node packages/darwin-arm64/native_audio.node
+
+      - name: Pack npm package
+        id: pack
+        working-directory: packages/darwin-arm64
+        run: |
+          TARBALL="$(npm pack)"
+          echo "tarball=$PWD/$TARBALL" >> "$GITHUB_OUTPUT"
+
+      - name: Upload npm package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-package-darwin-arm64
+          path: ${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error
+          retention-days: 1
+
+  build-win32-x64:
+    name: Build Windows x64 package
+    runs-on: blacksmith-4vcpu-windows-2025
+    needs: prepare
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Enable long paths
+        shell: powershell
+        run: |
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
+          git config --system core.longpaths true
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.BUILD_NODE_VERSION }}
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build native addon
+        run: pnpm run build:native
+
+      - name: Stage platform package
+        run: cp build/Release/native_audio.node packages/win32-x64/native_audio.node
+
+      - name: Pack npm package
+        id: pack
+        working-directory: packages/win32-x64
+        run: |
+          TARBALL="$(npm pack)"
+          echo "tarball=$(cygpath -w "$PWD/$TARBALL")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload npm package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-package-win32-x64
+          path: ${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish npm packages
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    needs:
+      - prepare
+      - build-macos-arm64
+      - build-win32-x64
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download platform package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npm-package-*
+          merge-multiple: true
+          path: dist/npm
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.PUBLISH_NODE_VERSION }}
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+
+      - name: Use npm with trusted publishing support
+        run: npm install --global npm@latest
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build TypeScript package
+        run: pnpm run build:ts
+
+      - name: Prepare main package metadata
+        run: |
+          node - "${{ needs.prepare.outputs.version }}" <<'NODE'
+          const fs = require('node:fs')
+
+          const version = process.argv[2]
+          const packagePath = 'packages/native-audio-node/package.json'
+          const pkg = JSON.parse(fs.readFileSync(packagePath, 'utf8'))
+
+          pkg.optionalDependencies = {
+            '@native-audio-node/darwin-arm64': version,
+            '@native-audio-node/win32-x64': version,
+          }
+
+          fs.writeFileSync(packagePath, `${JSON.stringify(pkg, null, 2)}\n`)
+          NODE
+
+      - name: Pack main npm package
+        id: pack-main
+        working-directory: packages/native-audio-node
+        run: |
+          TARBALL="$(npm pack)"
+          echo "tarball=$PWD/$TARBALL" >> "$GITHUB_OUTPUT"
+
+      - name: Publish npm packages
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NPM_TAG: ${{ needs.prepare.outputs.npm_tag }}
+        run: |
+          set -euo pipefail
+
+          publish_if_missing() {
+            local package_name="$1"
+            local package_file="$2"
+
+            if [[ -z "$package_file" || ! -f "$package_file" ]]; then
+              echo "Package tarball not found for ${package_name}" >&2
+              return 1
+            fi
+
+            if npm view "${package_name}@${VERSION}" version >/dev/null 2>&1; then
+              echo "Skipping ${package_name}@${VERSION}; already published"
+              return 0
+            fi
+
+            npm publish "$package_file" --access public --tag "$NPM_TAG" --provenance
+          }
+
+          publish_if_missing \
+            "@native-audio-node/darwin-arm64" \
+            "$(find dist/npm -maxdepth 1 -type f -name 'native-audio-node-darwin-arm64-*.tgz' | head -n 1)"
+
+          publish_if_missing \
+            "@native-audio-node/win32-x64" \
+            "$(find dist/npm -maxdepth 1 -type f -name 'native-audio-node-win32-x64-*.tgz' | head -n 1)"
+
+          publish_if_missing \
+            "native-audio-node" \
+            "${{ steps.pack-main.outputs.tarball }}"

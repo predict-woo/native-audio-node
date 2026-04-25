@@ -6,7 +6,7 @@
   "author": "",
   "repository": {
     "type": "git",
-    "url": ""
+    "url": "https://github.com/predict-woo/coreaudio-node.git"
   },
   "main": "native_audio.node",
   "files": [
